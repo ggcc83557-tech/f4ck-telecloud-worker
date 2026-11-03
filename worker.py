@@ -665,7 +665,7 @@ def _delayed_delete_superseded_gh_assets(
     token: str,
     old_parts: List[Dict[str, Any]],
     new_aid: Any,
-    grace_sec: float = 75.0,
+    grace_sec: float = 600.0,
 ) -> None:
     if grace_sec > 0:
         time.sleep(grace_sec)
@@ -773,7 +773,7 @@ def _bg_promote_single_gh_asset(
         if tok and old_parts:
             threading.Thread(
                 target=_delayed_delete_superseded_gh_assets,
-                args=(GH_REPO, tok, list(old_parts), new_aid, 75.0),
+                args=(GH_REPO, tok, list(old_parts), new_aid, 600.0),
                 daemon=True,
             ).start()
         print(f"[bg-gh-promote] Consolidated {out_filename} into 1-part HTTP 302 Fastly asset (id={new_aid})")
