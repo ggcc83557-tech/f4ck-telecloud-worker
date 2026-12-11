@@ -66,6 +66,7 @@ _http_sess.mount("https://", _adapter)
 _http_sess.mount("http://", _adapter)
 
 _bg_cdn_executor = ThreadPoolExecutor(max_workers=1)
+_bg_cleanup_executor = ThreadPoolExecutor(max_workers=2)
 _bg_tg_executor = ThreadPoolExecutor(max_workers=1)
 
 _worker_boot_ts = time.time()
@@ -662,24 +663,31 @@ def upload_via_gh_releases_10gbps(
 
 def _delayed_delete_superseded_gh_assets(
     repo: str,
-    token: str,
+    tokens: Any,
     old_parts: List[Dict[str, Any]],
     new_aid: Any,
-    grace_sec: float = 600.0,
+    grace_sec: float = 45.0,
 ) -> None:
     if grace_sec > 0:
         time.sleep(grace_sec)
+    tok_list = [tokens] if isinstance(tokens, str) else list(tokens or [])
+    tok_list = [str(t).strip() for t in tok_list if str(t).strip()]
+    if not tok_list:
+        return
     for pt in old_parts:
         aid = pt.get("asset_id") if isinstance(pt, dict) else None
         if aid and aid != new_aid:
-            try:
-                _http_sess.delete(
-                    f"https://api.github.com/repos/{repo}/releases/assets/{aid}",
-                    headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-                    timeout=12,
-                )
-            except Exception:
-                pass
+            for tok in tok_list:
+                try:
+                    dr = _http_sess.delete(
+                        f"https://api.github.com/repos/{repo}/releases/assets/{aid}",
+                        headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
+                        timeout=12,
+                    )
+                    if dr.status_code in (200, 204, 404):
+                        break
+                except Exception:
+                    pass
 
 
 def _bg_promote_single_gh_asset(
@@ -769,13 +777,23 @@ def _bg_promote_single_gh_asset(
             return
 
         new_aid = new_mf["parts"][0].get("asset_id")
-        tok = (os.getenv("GH_TOKEN") or os.getenv("F4CK_GH_TOKEN") or "").strip()
-        if tok and old_parts:
-            threading.Thread(
-                target=_delayed_delete_superseded_gh_assets,
-                args=(GH_REPO, tok, list(old_parts), new_aid, 600.0),
-                daemon=True,
-            ).start()
+        cand_toks = []
+        for _ek in ("GH_TOKEN", "GITHUB_TOKEN", "F4CK_GH_TOKEN"):
+            _tv = (os.getenv(_ek) or "").strip()
+            if _tv and _tv not in cand_toks:
+                cand_toks.append(_tv)
+        if cand_toks and old_parts:
+            try:
+                _bg_cleanup_executor.submit(
+                    _delayed_delete_superseded_gh_assets,
+                    GH_REPO,
+                    cand_toks,
+                    list(old_parts),
+                    new_aid,
+                    45.0,
+                )
+            except Exception:
+                pass
         print(f"[bg-gh-promote] Consolidated {out_filename} into 1-part HTTP 302 Fastly asset (id={new_aid})")
     except Exception as exc:
         sys.stderr.write(f"[bg-gh-promote] {exc}\n")
@@ -906,6 +924,7 @@ def upload_via_telecloud_go_fallback(
     status_mid: Optional[int],
     reply_to_mid: Optional[int],
     reply_markup: Optional[dict],
+    extra_meta: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Emergency fallback if GitHub Releases CDN is ever unreachable."""
     from telethon import TelegramClient
@@ -1015,12 +1034,15 @@ def upload_via_telecloud_go_fallback(
             )
         except Exception:
             pass
-    _notify_vps_job_done({
+    fb_payload: Dict[str, Any] = {
         "filename": ipa_path.name,
         "total_size": total_sz,
         "chat_id": int(chat_id),
         "parts": [{"index": 0, "size": total_sz, "tg_msg_id": mid_val}],
-    })
+    }
+    if isinstance(extra_meta, dict):
+        fb_payload.update({k: v for k, v in extra_meta.items() if v})
+    _notify_vps_job_done(fb_payload)
     return True
 
 
@@ -1353,6 +1375,29 @@ def _run_worker_unfairplay_cli(
             pass
 
 
+def _read_ipa_info_plist_version(ipa_path: Path) -> Dict[str, str]:
+    import plistlib
+    import zipfile
+
+    out = {"ipa_short_version": "", "ipa_build_version": "", "ipa_bundle_id": ""}
+    if not ipa_path or not ipa_path.is_file():
+        return out
+    try:
+        with zipfile.ZipFile(ipa_path, "r") as zf:
+            for name in zf.namelist():
+                parts = name.split("/")
+                if len(parts) == 3 and parts[0] == "Payload" and parts[1].endswith(".app") and parts[2] == "Info.plist":
+                    pl = plistlib.loads(zf.read(name))
+                    if isinstance(pl, dict):
+                        out["ipa_short_version"] = str(pl.get("CFBundleShortVersionString") or "").strip()
+                        out["ipa_build_version"] = str(pl.get("CFBundleVersion") or "").strip()
+                        out["ipa_bundle_id"] = str(pl.get("CFBundleIdentifier") or "").strip()
+                    break
+    except Exception as exc:
+        sys.stderr.write(f"[ver-check] failed reading Info.plist for {ipa_path.name}: {exc}\n")
+    return out
+
+
 def process_one_job(bot_token: str, job: Dict[str, Any]) -> None:
     if job.get("bench_only"):
         _run_bench_job(bot_token, job)
@@ -1376,6 +1421,10 @@ def process_one_job(bot_token: str, job: Dict[str, Any]) -> None:
     raw_mode = str(job.get("target_mode") or "ios").strip().lower()
     target_mode = "macos" if raw_mode in ("macos", "mac", "apple_silicon", "macos_arm64") else "ios"
     strip_account_data = bool(job.get("strip_account_data", True)) if target_mode == "ios" else False
+    external_version_id = str(job.get("external_version_id") or "").strip()
+    apple_external_version_id = str(job.get("apple_external_version_id") or "").strip()
+    expected_short_version = str(job.get("expected_short_version") or "").strip()
+    expected_build_version = str(job.get("expected_build_version") or "").strip()
 
     safe_title = sanitize_filename(title, bundle_id or item_id or "Game")
     safe_ver = sanitize_filename(version, "1.0")
@@ -1464,6 +1513,31 @@ def process_one_job(bot_token: str, job: Dict[str, Any]) -> None:
             notified_vps = True
             return
 
+        plist_info = _read_ipa_info_plist_version(out_ipa)
+        ipa_short_ver = plist_info.get("ipa_short_version") or ""
+        ipa_build_ver = plist_info.get("ipa_build_version") or ""
+        if expected_short_version and ipa_short_ver and ipa_short_ver != expected_short_version:
+            sys.stderr.write(
+                f"[ver-check] WARNING {out_filename}: Info.plist CFBundleShortVersionString={ipa_short_ver!r} "
+                f"!= expected_short_version={expected_short_version!r} "
+                f"(apple_ext={apple_external_version_id or external_version_id})\n"
+            )
+        if expected_build_version and ipa_build_ver and ipa_build_ver != expected_build_version:
+            sys.stderr.write(
+                f"[ver-check] WARNING {out_filename}: Info.plist CFBundleVersion={ipa_build_ver!r} "
+                f"!= expected_build_version={expected_build_version!r} "
+                f"(apple_ext={apple_external_version_id or external_version_id})\n"
+            )
+        ver_provenance: Dict[str, Any] = {}
+        if external_version_id:
+            ver_provenance["external_version_id"] = external_version_id
+        if apple_external_version_id:
+            ver_provenance["apple_external_version_id"] = apple_external_version_id
+        if ipa_short_ver:
+            ver_provenance["ipa_short_version"] = ipa_short_ver
+        if ipa_build_ver:
+            ver_provenance["ipa_build_version"] = ipa_build_ver
+
         dec_size = out_ipa.stat().st_size
         sz_label = (
             f"{dec_size / (1024 ** 3):.2f} GB"
@@ -1523,6 +1597,7 @@ def process_one_job(bot_token: str, job: Dict[str, Any]) -> None:
                 "total_elapsed_s": gh_mf.get("total_elapsed_s") or 0.0,
                 "dl_speed_mbs": dl_spd,
                 **dec_telem,
+                **ver_provenance,
             })
             notified_vps = True
             _set_worker_state(False, "", "idle", job_id="", push_now=False)
@@ -1618,6 +1693,7 @@ def process_one_job(bot_token: str, job: Dict[str, Any]) -> None:
                 status_mid=status_mid,
                 reply_to_mid=reply_to_mid,
                 reply_markup=kb,
+                extra_meta=ver_provenance,
             )
         if ok_fb:
             notified_vps = True
@@ -1664,6 +1740,7 @@ def main() -> None:
     finally:
         _set_worker_state(True, "", "draining_bg")
         _bg_cdn_executor.shutdown(wait=True)
+        _bg_cleanup_executor.shutdown(wait=True)
         _bg_tg_executor.shutdown(wait=True)
         _set_worker_state(False, "", "stopped")
         _worker_stop_evt.set()
