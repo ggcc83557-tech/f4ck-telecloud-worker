@@ -1379,19 +1379,47 @@ def _read_ipa_info_plist_version(ipa_path: Path) -> Dict[str, str]:
     import plistlib
     import zipfile
 
-    out = {"ipa_short_version": "", "ipa_build_version": "", "ipa_bundle_id": ""}
+    out = {
+        "ipa_short_version": "",
+        "ipa_build_version": "",
+        "ipa_bundle_id": "",
+        "itunes_ext_id": "",
+        "itunes_short_version": "",
+        "itunes_build_version": "",
+        "itunes_bundle_id": "",
+    }
     if not ipa_path or not ipa_path.is_file():
         return out
     try:
         with zipfile.ZipFile(ipa_path, "r") as zf:
+            got_info = False
+            got_itunes = False
             for name in zf.namelist():
                 parts = name.split("/")
-                if len(parts) == 3 and parts[0] == "Payload" and parts[1].endswith(".app") and parts[2] == "Info.plist":
-                    pl = plistlib.loads(zf.read(name))
-                    if isinstance(pl, dict):
-                        out["ipa_short_version"] = str(pl.get("CFBundleShortVersionString") or "").strip()
-                        out["ipa_build_version"] = str(pl.get("CFBundleVersion") or "").strip()
-                        out["ipa_bundle_id"] = str(pl.get("CFBundleIdentifier") or "").strip()
+                if (not got_info) and len(parts) == 3 and parts[0] == "Payload" and parts[1].endswith(".app") and parts[2] == "Info.plist":
+                    try:
+                        pl = plistlib.loads(zf.read(name))
+                        if isinstance(pl, dict):
+                            out["ipa_short_version"] = str(pl.get("CFBundleShortVersionString") or "").strip()
+                            out["ipa_build_version"] = str(pl.get("CFBundleVersion") or "").strip()
+                            out["ipa_bundle_id"] = str(pl.get("CFBundleIdentifier") or "").strip()
+                            got_info = True
+                    except Exception:
+                        pass
+                elif (not got_itunes) and name == "iTunesMetadata.plist":
+                    try:
+                        im = plistlib.loads(zf.read(name))
+                        if isinstance(im, dict):
+                            ext_v = im.get("softwareVersionExternalIdentifier")
+                            if ext_v is not None and str(ext_v).strip().isdigit():
+                                out["itunes_ext_id"] = str(ext_v).strip()
+                            out["itunes_short_version"] = str(im.get("bundleShortVersionString") or "").strip()
+                            out["itunes_build_version"] = str(im.get("bundleVersion") or "").strip()
+                            out["itunes_bundle_id"] = str(im.get("softwareVersionBundleId") or "").strip()
+                            got_itunes = True
+                    except Exception:
+                        pass
+                if got_info and got_itunes:
                     break
     except Exception as exc:
         sys.stderr.write(f"[ver-check] failed reading Info.plist for {ipa_path.name}: {exc}\n")
@@ -1423,11 +1451,15 @@ def process_one_job(bot_token: str, job: Dict[str, Any]) -> None:
     strip_account_data = bool(job.get("strip_account_data", True)) if target_mode == "ios" else False
     external_version_id = str(job.get("external_version_id") or "").strip()
     apple_external_version_id = str(job.get("apple_external_version_id") or "").strip()
+    target_external_version_id = str(job.get("target_external_version_id") or apple_external_version_id or external_version_id or "").strip()
     expected_short_version = str(job.get("expected_short_version") or "").strip()
     expected_build_version = str(job.get("expected_build_version") or "").strip()
+    store_version = re.sub(r"^[vV]+(?=\d)", "", str(job.get("store_version") or version or "").strip()).strip() or version
+    store_release_date = str(job.get("store_release_date") or "").strip()
 
     safe_title = sanitize_filename(title, bundle_id or item_id or "Game")
-    safe_ver = sanitize_filename(version, "1.0")
+    clean_ver_wk = re.sub(r"^[vV]+(?=\d)", "", str(version or "").strip()).strip() or "1.0"
+    safe_ver = sanitize_filename(clean_ver_wk, "1.0")
     suffix = "macOS" if target_mode == "macos" else "Decrypted"
     out_filename = os.path.basename(str(job.get("out_filename") or "").strip()) or f"{safe_title}_v{safe_ver}_{suffix}.ipa"
     store_link = str(job.get("store_url") or "") or (
@@ -1494,6 +1526,7 @@ def process_one_job(bot_token: str, job: Dict[str, Any]) -> None:
             status_mid,
             caption_base + ("\nConverting for macOS..." if target_mode == "macos" else "\nDecrypting..."),
         )
+        enc_plist_info = _read_ipa_info_plist_version(enc_ipa)
         dec_rc, dec_err, dec_telem = _run_worker_unfairplay_cli(
             enc_ipa=enc_ipa,
             out_ipa=out_ipa,
@@ -1516,27 +1549,61 @@ def process_one_job(bot_token: str, job: Dict[str, Any]) -> None:
         plist_info = _read_ipa_info_plist_version(out_ipa)
         ipa_short_ver = plist_info.get("ipa_short_version") or ""
         ipa_build_ver = plist_info.get("ipa_build_version") or ""
-        if expected_short_version and ipa_short_ver and ipa_short_ver != expected_short_version:
+        ipa_bundle_id = plist_info.get("ipa_bundle_id") or ""
+        got_itunes_ext = plist_info.get("itunes_ext_id") or enc_plist_info.get("itunes_ext_id") or ""
+
+        # Fail-Closed Post-Decrypt Verification Gate (Invariant I3): NEVER upload mismatched or stale build!
+        ver_fail_reason = ""
+        if bundle_id and ipa_bundle_id and ipa_bundle_id.lower() != bundle_id.lower():
+            ver_fail_reason = f"Info.plist CFBundleIdentifier={ipa_bundle_id!r} != expected bundle_id={bundle_id!r}"
+        elif target_external_version_id.isdigit() and got_itunes_ext.isdigit() and int(got_itunes_ext) < int(target_external_version_id):
+            ver_fail_reason = f"iTunesMetadata ext_id={got_itunes_ext} < target_ext_id={target_external_version_id}"
+        elif expected_short_version and ipa_short_ver and ipa_short_ver != expected_short_version:
+            ver_fail_reason = f"Info.plist CFBundleShortVersionString={ipa_short_ver!r} != expected_short_version={expected_short_version!r}"
+        elif expected_build_version and ipa_build_ver and ipa_build_ver != expected_build_version:
+            ver_fail_reason = f"Info.plist CFBundleVersion={ipa_build_ver!r} != expected_build_version={expected_build_version!r}"
+
+        if ver_fail_reason:
             sys.stderr.write(
-                f"[ver-check] WARNING {out_filename}: Info.plist CFBundleShortVersionString={ipa_short_ver!r} "
-                f"!= expected_short_version={expected_short_version!r} "
-                f"(apple_ext={apple_external_version_id or external_version_id})\n"
+                f"[ver-check] REJECTED {out_filename}: {ver_fail_reason} "
+                f"(apple_ext={apple_external_version_id or external_version_id}, itunes_ext={got_itunes_ext})\n"
             )
-        if expected_build_version and ipa_build_ver and ipa_build_ver != expected_build_version:
-            sys.stderr.write(
-                f"[ver-check] WARNING {out_filename}: Info.plist CFBundleVersion={ipa_build_ver!r} "
-                f"!= expected_build_version={expected_build_version!r} "
-                f"(apple_ext={apple_external_version_id or external_version_id})\n"
-            )
-        ver_provenance: Dict[str, Any] = {}
+            try:
+                out_ipa.unlink(missing_ok=True)
+            except Exception:
+                pass
+            _notify_vps_job_done({
+                "filename": out_filename,
+                "web_job_id": web_job_id,
+                "fallback_needed": False,
+                "verification_failed": True,
+                "error": f"Apple CDN đang đồng bộ bản mới ({ver_fail_reason}), vui lòng thử lại sau 1-2 phút.",
+            })
+            notified_vps = True
+            _set_worker_state(False, "", "idle", job_id="", push_now=False)
+            return
+
+        eff_apple_ext = got_itunes_ext or apple_external_version_id
+        ver_provenance: Dict[str, Any] = {
+            "store_version": store_version,
+        }
+        if store_release_date:
+            ver_provenance["store_release_date"] = store_release_date
         if external_version_id:
             ver_provenance["external_version_id"] = external_version_id
-        if apple_external_version_id:
-            ver_provenance["apple_external_version_id"] = apple_external_version_id
+        if eff_apple_ext:
+            ver_provenance["apple_external_version_id"] = eff_apple_ext
         if ipa_short_ver:
             ver_provenance["ipa_short_version"] = ipa_short_ver
         if ipa_build_ver:
             ver_provenance["ipa_build_version"] = ipa_build_ver
+            ver_provenance["ipa_bundle_version"] = ipa_build_ver
+        if ipa_bundle_id:
+            ver_provenance["ipa_bundle_id"] = ipa_bundle_id
+        if expected_short_version:
+            ver_provenance["expected_short_version"] = expected_short_version
+        if expected_build_version:
+            ver_provenance["expected_build_version"] = expected_build_version
 
         dec_size = out_ipa.stat().st_size
         sz_label = (
